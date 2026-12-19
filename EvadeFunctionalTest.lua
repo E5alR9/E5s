@@ -383,10 +383,10 @@ print([[
      \|_______|\|_______|\|__|\|__|\|_______|\|__|\|__|\|_______|
     ]])
 -- EvadeInGameAllInOne.lua
--- 原腳本執行後，只需要再執行這一支：先修正，再自動測試。
+-- 單一整合版：原腳本＋相容修正＋遊戲內測試，不需要另外執行其他腳本。
 
 -- EvadeInGameFix23.lua
--- 先執行原腳本，再執行此遊戲內修正。
+-- 此區段接在原腳本後自動執行，不需要另外啟動。
 -- 不讀寫任何電腦檔案，不修改原腳本；只補上新版 Timer 路徑相容。
 
 local Players = game:GetService("Players")
@@ -531,7 +531,7 @@ if customLabel and not _G.EvadeFix23TimerSync then
 elseif customLabel then
     print("[3] Timer 新路徑修正已經在運行")
 else
-    warn("[3] 找不到 CustomTimerGui.DisplayTimer；請先執行原腳本")
+    warn("[3] 找不到 CustomTimerGui.DisplayTimer；原腳本 UI 可能尚未建立")
 end
 
 -- 3B. 主腳本自動加速：只有新版 RoundTimer 存在時才啟用，避免舊版雙重執行。
@@ -675,7 +675,7 @@ end
 task.wait(1)
 
 -- EvadeInGameTest.lua
--- 用法：先在 Roblox Evade 執行原腳本，再執行這個測試腳本。
+-- 此區段會在修正後自動測試，並把完整結果複製到剪貼簿。
 -- 不讀取或修改任何電腦檔案，直接測試目前遊戲中正在運行的功能。
 
 local CONFIG = {
@@ -699,22 +699,29 @@ local Results = {
     Failed = 0,
     Skipped = 0,
     Failures = {},
+    Entries = {},
 }
 
 local function pass(message)
     Results.Passed = Results.Passed + 1
-    print("[PASS] " .. message)
+    local entry = "[PASS] " .. message
+    table.insert(Results.Entries, entry)
+    print(entry)
 end
 
 local function fail(message)
     Results.Failed = Results.Failed + 1
     table.insert(Results.Failures, message)
-    warn("[FAIL] " .. message)
+    local entry = "[FAIL] " .. message
+    table.insert(Results.Entries, entry)
+    warn(entry)
 end
 
 local function skip(message)
     Results.Skipped = Results.Skipped + 1
-    warn("[SKIP] " .. message)
+    local entry = "[SKIP] " .. message
+    table.insert(Results.Entries, entry)
+    warn(entry)
 end
 
 local function expect(condition, message)
@@ -1252,4 +1259,43 @@ end
 print("回合測試使用本地假鬼，會讓原腳本計數器增加 3；測試物件已清除。")
 print("原腳本與電腦檔案都沒有被修改。")
 
+-- 將每項測試結果整理成純文字，方便直接貼上回報。
+local reportLines = {
+    "=== Evade 遊戲內測試結果 ===",
+    string.format("通過：%d｜失敗：%d｜略過：%d", Results.Passed, Results.Failed, Results.Skipped),
+    "",
+}
+for _, entry in ipairs(Results.Entries) do
+    table.insert(reportLines, entry)
+end
+table.insert(reportLines, "")
+table.insert(reportLines, "SKIP 代表當下條件不足，不是通過。")
+if CONFIG.BlockMapCommand then
+    table.insert(reportLines, "換圖測試已攔截實際換圖，只確認指令是否觸發。")
+end
+table.insert(reportLines, "原始 Evade.txt 沒有被修改。")
+local report = table.concat(reportLines, "\n")
+
+-- 優先使用常見的 setclipboard，並相容部分執行器的 toclipboard。
+local copyToClipboard = nil
+if type(setclipboard) == "function" then
+    copyToClipboard = setclipboard
+elseif type(toclipboard) == "function" then
+    copyToClipboard = toclipboard
+end
+
+if copyToClipboard then
+    local copied, copyError = pcall(copyToClipboard, report)
+    if copied then
+        print("✅ 測試結果已複製到剪貼簿，可直接貼上傳給我。")
+    else
+        warn("❌ 剪貼簿複製失敗：" .. tostring(copyError))
+        warn("請改為複製下方輸出的完整測試結果。")
+    end
+else
+    warn("❌ 這個執行器沒有提供 setclipboard 或 toclipboard，無法自動複製。")
+    warn("請改為複製下方輸出的完整測試結果。")
+end
+
+print(report)
 return Results
