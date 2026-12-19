@@ -1,38 +1,44 @@
--- EvadeFunctionalTest.lua
--- 獨立功能測試：不修改 Evade.txt，不執行其中的正式遊戲指令。
--- 主程式會在記憶體中的模擬 Roblox 環境執行，Remote、按鍵、角色、UI 與外部載入均為測試替身。
+-- EvadeInGameTest.lua
+-- 用法：先在 Roblox Evade 執行原腳本，再執行這個測試腳本。
+-- 不讀取或修改任何電腦檔案，直接測試目前遊戲中正在運行的功能。
 
 local CONFIG = {
-    SourcePath = [[C:\Users\qiwai\OneDrive\Desktop\Evade.txt]],
-    CheckRemoteScripts = true, -- 額外檢查外部腳本能下載且語法可編譯，但不執行它們
-    MaxRemoteDepth = 4,
-    MaxRemoteScripts = 50,
+    TestG5 = true,
+    TestRevive = true,
+    TestAutoTime = true,
+    TestRoundCounterAndMap = true,
+
+    -- true：只確認原腳本有送出換圖指令，但攔截該指令，避免測試時真的換圖。
+    -- false：把換圖指令真正送給伺服器。
+    BlockMapCommand = true,
+
+    RemoteTimeout = 3,
+    G5Timeout = 5,
+    AutoTimeTimeout = 12,
+    RoundTimeout = 3,
 }
 
-local Suite = {
+local Results = {
     Passed = 0,
     Failed = 0,
+    Skipped = 0,
     Failures = {},
 }
 
-local function pass(name)
-    Suite.Passed += 1
-    print("[PASS] " .. name)
+local function pass(message)
+    Results.Passed = Results.Passed + 1
+    print("[PASS] " .. message)
 end
 
-local function fail(name, err)
-    Suite.Failed += 1
-    table.insert(Suite.Failures, name .. "｜" .. tostring(err))
-    warn("[FAIL] " .. name .. "｜" .. tostring(err))
+local function fail(message)
+    Results.Failed = Results.Failed + 1
+    table.insert(Results.Failures, message)
+    warn("[FAIL] " .. message)
 end
 
-local function test(name, callback)
-    local ok, err = pcall(callback)
-    if ok then
-        pass(name)
-    else
-        fail(name, err)
-    end
+local function skip(message)
+    Results.Skipped = Results.Skipped + 1
+    warn("[SKIP] " .. message)
 end
 
 local function expect(condition, message)
@@ -41,917 +47,508 @@ local function expect(condition, message)
     end
 end
 
-local function equal(actual, expected, message)
-    if actual ~= expected then
-        error(string.format("%s｜預期=%s，實際=%s", message or "數值不同", tostring(expected), tostring(actual)), 2)
+local function skipTest(reason)
+    error({SkipReason = reason}, 2)
+end
+
+local function test(name, callback)
+    local ok, err = pcall(callback)
+    if ok then
+        pass(name)
+    elseif type(err) == "table" and err.SkipReason then
+        skip(name .. "｜" .. err.SkipReason)
+    else
+        fail(name .. "｜" .. tostring(err))
     end
 end
 
-local REAL_LOADSTRING = loadstring
-
-local function createSandbox()
-    local registry = {}
-    local services = {}
-    local spawned = {}
-    local remoteCalls = {}
-    local keyEvents = {}
-    local httpRequests = {}
-    local executedRemoteSources = {}
-    local logs = {}
-    local waitControl = {Count = 0, ThrowAfter = nil}
-    local LOOP_STOP = {}
-
-    local Enum
-    Enum = setmetatable({}, {
-        __index = function(self, key)
-            local branch = setmetatable({}, {
-                __index = function(branchSelf, childKey)
-                    local value = {EnumType = key, Name = childKey}
-                    rawset(branchSelf, childKey, value)
-                    return value
-                end,
-            })
-            rawset(self, key, branch)
-            return branch
-        end,
-    })
-
-    local function newEvent()
-        local event = {Callbacks = {}}
-
-        function event:Connect(callback)
-            table.insert(self.Callbacks, callback)
-            local connection = {Connected = true}
-            function connection:Disconnect()
-                self.Connected = false
-            end
-            return connection
+local function waitUntil(predicate, timeout)
+    local startTime = os.clock()
+    repeat
+        if predicate() then
+            return true
         end
+        task.wait(0.05)
+    until os.clock() - startTime >= timeout
+    return predicate()
+end
 
-        function event:Fire(...)
-            local callbacks = {}
-            for _, callback in ipairs(self.Callbacks) do
-                table.insert(callbacks, callback)
-            end
-            for _, callback in ipairs(callbacks) do
-                callback(...)
-            end
-        end
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 5)
 
-        return event
-    end
+local CoreGui = nil
+pcall(function()
+    CoreGui = game:GetService("CoreGui")
+end)
 
-    local function newObject(className, name, parent)
-        local object = {
-            ClassName = className,
-            Name = name or className,
-            Parent = parent,
-            Attributes = {},
-            Visible = true,
-            Enabled = true,
-        }
-        table.insert(registry, object)
-
-        setmetatable(object, {
-            __index = function(self, key)
-                for _, candidate in ipairs(registry) do
-                    if rawget(candidate, "Parent") == self and candidate.Name == key then
-                        return candidate
-                    end
-                end
-                return nil
-            end,
-        })
-
-        function object:GetChildren()
-            local children = {}
-            for _, candidate in ipairs(registry) do
-                if rawget(candidate, "Parent") == self then
-                    table.insert(children, candidate)
-                end
-            end
-            return children
-        end
-
-        function object:FindFirstChild(childName)
-            for _, candidate in ipairs(registry) do
-                if rawget(candidate, "Parent") == self and candidate.Name == childName then
-                    return candidate
-                end
-            end
-            return nil
-        end
-
-        function object:WaitForChild(childName, _)
-            return self:FindFirstChild(childName)
-        end
-
-        function object:IsA(expectedClass)
-            if expectedClass == "Instance" or expectedClass == self.ClassName then
-                return true
-            end
-            if expectedClass == "GuiObject" then
-                return self.ClassName == "Frame"
-                    or self.ClassName == "TextButton"
-                    or self.ClassName == "TextLabel"
-                    or self.ClassName == "TextBox"
-            end
-            return false
-        end
-
-        function object:GetAttribute(attributeName)
-            return self.Attributes[attributeName]
-        end
-
-        function object:SetAttribute(attributeName, value)
-            self.Attributes[attributeName] = value
-        end
-
-        function object:GetState()
-            return self.HumanoidState or Enum.HumanoidStateType.None
-        end
-
-        function object:GetFullName()
-            if self.Parent then
-                return self.Parent:GetFullName() .. "." .. self.Name
-            end
-            return self.Name
-        end
-
-        function object:Destroy()
-            self.Parent = nil
-        end
-
-        if className == "RemoteEvent" then
-            function object:FireServer(...)
-                table.insert(remoteCalls, {
-                    Remote = self,
-                    Args = {N = select("#", ...), ...},
-                })
-            end
-        elseif className == "TextButton" then
-            object.MouseButton1Click = newEvent()
-        end
-
-        return object
-    end
-
-    local gameObject = newObject("DataModel", "game")
-    function gameObject:GetService(serviceName)
-        local service = services[serviceName]
-        if not service then
-            error("Mock service not found: " .. serviceName)
-        end
-        return service
-    end
-
-    function gameObject:HttpGet(url)
-        table.insert(httpRequests, url)
-        return "-- SANDBOX_REMOTE\n-- " .. url
-    end
-
-    local players = newObject("Players", "Players", gameObject)
-    local replicatedStorage = newObject("ReplicatedStorage", "ReplicatedStorage", gameObject)
-    local virtualInputManager = newObject("VirtualInputManager", "VirtualInputManager", gameObject)
-    local coreGui = newObject("CoreGui", "CoreGui", gameObject)
-    local workspace = newObject("Workspace", "Workspace", gameObject)
-
-    services.Players = players
-    services.ReplicatedStorage = replicatedStorage
-    services.VirtualInputManager = virtualInputManager
-    services.CoreGui = coreGui
-    services.Workspace = workspace
-
-    local localPlayer = newObject("Player", "TestPlayer", players)
-    localPlayer.Name = "TestPlayer"
-    localPlayer.UserId = 123456
-    localPlayer.Character = nil
-    localPlayer.CharacterAdded = newEvent()
-    players.LocalPlayer = localPlayer
-
-    local playerGui = newObject("PlayerGui", "PlayerGui", localPlayer)
-    local remotes = newObject("Folder", "Remotes", replicatedStorage)
-    local session = newObject("Folder", "Session", remotes)
-    local admin = newObject("Folder", "Admin", remotes)
-    local setPlayerMode = newObject("RemoteEvent", "SetPlayerMode", session)
-    local vipCommand = newObject("RemoteEvent", "VIPCommand", admin)
-
-    function players:GetPlayerFromCharacter(character)
-        if character and character.IsRealPlayer then
-            return localPlayer
-        end
+local function findRemote(category, name)
+    local root = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:FindFirstChild("Events")
+    if not root then
         return nil
     end
-
-    function virtualInputManager:SendKeyEvent(isDown, keyCode, _, _)
-        table.insert(keyEvents, {
-            IsDown = isDown,
-            KeyCode = keyCode,
-        })
-    end
-
-    local taskMock = {}
-    function taskMock.spawn(callback)
-        table.insert(spawned, callback)
-    end
-
-    function taskMock.wait(seconds)
-        waitControl.Count += 1
-        if waitControl.ThrowAfter and waitControl.Count >= waitControl.ThrowAfter then
-            error(LOOP_STOP)
-        end
-        return seconds
-    end
-
-    local Instance = {
-        new = function(className)
-            return newObject(className, className, nil)
-        end,
-    }
-    local UDim2 = {
-        new = function(...)
-            return {Type = "UDim2", Values = {...}}
-        end,
-    }
-    local UDim = {
-        new = function(...)
-            return {Type = "UDim", Values = {...}}
-        end,
-    }
-    local Color3 = {
-        new = function(...)
-            return {Type = "Color3", Values = {...}}
-        end,
-        fromRGB = function(...)
-            return {Type = "Color3", Values = {...}}
-        end,
-    }
-
-    local function printMock(...)
-        local pieces = {}
-        for index = 1, select("#", ...) do
-            table.insert(pieces, tostring(select(index, ...)))
-        end
-        table.insert(logs, table.concat(pieces, "\t"))
-    end
-
-    local function loadstringMock(code)
-        return function()
-            table.insert(executedRemoteSources, code)
-        end
-    end
-
-    local deps = {
-        game = gameObject,
-        workspace = workspace,
-        Instance = Instance,
-        Enum = Enum,
-        UDim2 = UDim2,
-        UDim = UDim,
-        Color3 = Color3,
-        task = taskMock,
-        print = printMock,
-        loadstring = loadstringMock,
-    }
-
-    local api = {
-        Deps = deps,
-        Enum = Enum,
-        NewObject = newObject,
-        LocalPlayer = localPlayer,
-        PlayerGui = playerGui,
-        Workspace = workspace,
-        ReplicatedStorage = replicatedStorage,
-        Remotes = remotes,
-        SetPlayerMode = setPlayerMode,
-        VIPCommand = vipCommand,
-        Spawned = spawned,
-        RemoteCalls = remoteCalls,
-        KeyEvents = keyEvents,
-        HttpRequests = httpRequests,
-        ExecutedRemoteSources = executedRemoteSources,
-        Logs = logs,
-    }
-
-    function api.ResetWait(throwAfter)
-        waitControl.Count = 0
-        waitControl.ThrowAfter = throwAfter
-    end
-
-    function api.RunSpawn(index, throwAfter)
-        local callback = spawned[index]
-        expect(type(callback) == "function", "找不到第 " .. tostring(index) .. " 個 task.spawn 工作")
-        api.ResetWait(throwAfter)
-        local ok, err = pcall(callback)
-        if not ok and err ~= LOOP_STOP then
-            error("背景工作執行錯誤：" .. tostring(err), 2)
-        end
-        if throwAfter and err ~= LOOP_STOP then
-            error("背景循環沒有在預定的測試中斷點停止", 2)
-        end
-    end
-
-    function api.ClearRemoteCalls()
-        for index = #remoteCalls, 1, -1 do
-            remoteCalls[index] = nil
-        end
-    end
-
-    function api.ClearKeyEvents()
-        for index = #keyEvents, 1, -1 do
-            keyEvents[index] = nil
-        end
-    end
-
-    function api.ClearLogs()
-        for index = #logs, 1, -1 do
-            logs[index] = nil
-        end
-    end
-
-    function api.ClearChildren(parent)
-        for _, child in ipairs(parent:GetChildren()) do
-            child.Parent = nil
-        end
-    end
-
-    function api.EnsurePlayersFolder()
-        local folder = workspace:FindFirstChild("Players")
-        if not folder then
-            folder = newObject("Folder", "Players", workspace)
-        end
-        return folder
-    end
-
-    function api.SetMonsterPresent(present)
-        local folder = api.EnsurePlayersFolder()
-        api.ClearChildren(folder)
-        if present then
-            newObject("Model", "TestMonster", folder)
-        end
-        return folder
-    end
-
-    function api.SetRoundTimerVisible(visible)
-        local current = playerGui
-        for _, name in ipairs({"Game", "HUD", "Overlay", "RoundOverlay"}) do
-            local child = current:FindFirstChild(name)
-            if not child then
-                child = newObject("Frame", name, current)
-            end
-            child.Visible = true
-            current = child
-        end
-
-        local roundTimer = current:FindFirstChild("RoundTimer")
-        if not roundTimer then
-            roundTimer = newObject("Frame", "RoundTimer", current)
-        end
-        roundTimer.Visible = visible
-        return roundTimer
-    end
-
-    function api.HasLog(text)
-        for _, message in ipairs(logs) do
-            if string.find(message, text, 1, true) then
-                return true
-            end
-        end
-        return false
-    end
-
-    return api
+    local categoryFolder = root:FindFirstChild(category)
+    return (categoryFolder and categoryFolder:FindFirstChild(name)) or root:FindFirstChild(name)
 end
 
-local function hasRemoteCall(sandbox, remote, expectedArgs)
-    for _, call in ipairs(sandbox.RemoteCalls) do
-        if call.Remote == remote then
-            if not expectedArgs then
-                return true
-            end
-            if call.Args.N == #expectedArgs then
-                local matches = true
-                for index, expected in ipairs(expectedArgs) do
-                    if call.Args[index] ~= expected then
-                        matches = false
-                        break
-                    end
+local SetPlayerMode = findRemote("Session", "SetPlayerMode")
+local VIPCommand = findRemote("Admin", "VIPCommand")
+
+local function findGui(name)
+    local found = PlayerGui and PlayerGui:FindFirstChild(name)
+    if found then
+        return found
+    end
+    if CoreGui then
+        return CoreGui:FindFirstChild(name)
+    end
+    return nil
+end
+
+local EvadeGui = findGui("EvadeMergedGui")
+local KeyButton = EvadeGui and EvadeGui:FindFirstChild("AutoKeyToggle")
+local RoundGui = findGui("RoundCounterGui")
+local CounterLabel = RoundGui and RoundGui:FindFirstChild("CounterLabel")
+local CustomTimerGui = findGui("CustomTimerGui")
+local CustomTimerLabel = CustomTimerGui and CustomTimerGui:FindFirstChild("DisplayTimer")
+
+if not EvadeGui then
+    fail("找不到 EvadeMergedGui。請先在同一個遊戲工作階段執行原腳本，再執行此測試")
+    return Results
+end
+
+local function getChildPath(root, names)
+    local current = root
+    for _, name in ipairs(names) do
+        if not current then
+            return nil
+        end
+        current = current:FindFirstChild(name)
+    end
+    return current
+end
+
+local function getOriginalTimer()
+    return getChildPath(PlayerGui, {
+        "Game",
+        "HUD",
+        "Overlay",
+        "RoundOverlay",
+        "RoundTimer",
+        "IngameRoundTimer",
+        "Timer",
+    })
+end
+
+local function getRoundTimerFrame()
+    return getChildPath(PlayerGui, {"Game", "HUD", "Overlay", "RoundOverlay", "RoundTimer"})
+end
+
+local function isTrulyVisible(element)
+    if not element or not element.Visible then
+        return false
+    end
+    local current = element.Parent
+    while current do
+        if current:IsA("ScreenGui") then
+            return current.Enabled
+        elseif current:IsA("GuiObject") and not current.Visible then
+            return false
+        end
+        current = current.Parent
+    end
+    return true
+end
+
+local function getPlayersFolder()
+    return Workspace:FindFirstChild("Players")
+end
+
+local function getInGameCharacter()
+    local folder = getPlayersFolder()
+    if not folder then
+        return nil
+    end
+    return folder:FindFirstChild(LocalPlayer.Name) or folder:FindFirstChild(tostring(LocalPlayer.UserId))
+end
+
+local function isFieldClean()
+    local folder = getPlayersFolder()
+    if not folder then
+        return false
+    end
+    for _, entity in ipairs(folder:GetChildren()) do
+        if entity.Name ~= "EvadeInGameTestMonster" and not Players:GetPlayerFromCharacter(entity) then
+            return false
+        end
+    end
+    return true
+end
+
+local FireLogs = {}
+local KeyLogs = {}
+local RoundTestRunning = false
+local OldNamecall = nil
+local HookAvailable = false
+
+-- 只觀察原腳本實際送出的 Remote 與 VIM 按鍵；除了可設定的測試換圖指令外，其餘全部照常轉發。
+if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+    local ok, err = pcall(function()
+        OldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            local args = {N = select("#", ...), ...}
+
+            if method == "FireServer" then
+                table.insert(FireLogs, {
+                    Time = os.clock(),
+                    Remote = self,
+                    Args = args,
+                })
+
+                if RoundTestRunning
+                    and CONFIG.BlockMapCommand
+                    and self == VIPCommand
+                    and args[1] == "!map ValleyViewMall" then
+                    return nil
                 end
-                if matches then
-                    return true
-                end
+            elseif method == "SendKeyEvent" and self == VirtualInputManager then
+                table.insert(KeyLogs, {
+                    Time = os.clock(),
+                    IsDown = args[1],
+                    KeyCode = args[2],
+                })
             end
+
+            return OldNamecall(self, ...)
+        end)
+    end)
+    HookAvailable = ok and OldNamecall ~= nil
+    if not HookAvailable then
+        warn("[HOOK] Remote／按鍵觀察功能無法啟用：" .. tostring(err))
+    end
+end
+
+local function hasFire(remote, command)
+    for _, entry in ipairs(FireLogs) do
+        if entry.Remote == remote and entry.Args[1] == command then
+            return true
         end
     end
     return false
 end
 
-local function expectRemoteCall(sandbox, remote, expectedArgs, message)
-    expect(hasRemoteCall(sandbox, remote, expectedArgs), message or "沒有找到預期的 Remote 呼叫")
+local function waitForFire(remote, command, timeout)
+    return waitUntil(function()
+        return hasFire(remote, command)
+    end, timeout)
 end
 
-local function setReviveScenario(sandbox, scenario)
-    local folder = sandbox.EnsurePlayersFolder()
-    sandbox.ClearChildren(folder)
-
-    if scenario.RemovePlayersFolder then
-        folder.Parent = nil
-        return
-    end
-    if scenario.MissingCharacter then
-        return
-    end
-
-    local characterName = scenario.UseUserId and tostring(sandbox.LocalPlayer.UserId) or sandbox.LocalPlayer.Name
-    local character = sandbox.NewObject("Model", characterName, folder)
-    character.IsRealPlayer = true
-    character.Attributes.State = scenario.State
-    character.Attributes.Downed = scenario.Downed
-
-    if not scenario.WithoutHumanoid then
-        local humanoid = sandbox.NewObject("Humanoid", "Humanoid", character)
-        humanoid.Health = scenario.Health or 100
-        humanoid.HumanoidState = scenario.HumanoidState
-    end
-end
-
-local function runReviveOnce(sandbox, exports, scenario)
-    setReviveScenario(sandbox, scenario)
-    sandbox.ClearRemoteCalls()
-    sandbox.RunSpawn(4, 2)
-end
-
-local function trim(value)
-    return value:match("^%s*(.-)%s*$")
-end
-
-local function collectStringVariables(source)
-    local variables = {}
-    for name, value in source:gmatch('local%s+([%a_][%w_]*)%s*=%s*"([^"\r\n]-)"') do
-        variables[name] = value
-    end
-    return variables
-end
-
-local function resolveHttpExpression(expression, variables)
-    local pieces = {}
-    for part in (expression .. ".."):gmatch("(.-)%.%.") do
-        part = trim(part)
-        local literal = part:match('^"(.-)"$') or part:match("^'(.-)'$")
-        if literal then
-            table.insert(pieces, literal)
-        elseif variables[part] then
-            table.insert(pieces, variables[part])
-        else
-            return nil
+local function hasSetPlayerModeTrue()
+    for _, entry in ipairs(FireLogs) do
+        if entry.Remote == SetPlayerMode and entry.Args[1] == true then
+            return true
         end
     end
-    local url = table.concat(pieces)
-    return url:match("^https?://") and url or nil
+    return false
 end
 
-local function extractLoadstringUrls(source)
-    local variables = collectStringVariables(source)
-    local urls = {}
-    for expression in source:gmatch('loadstring%s*%(%s*game%s*:%s*HttpGet%s*%((.-)%)%s*%)') do
-        local url = resolveHttpExpression(expression, variables)
-        if url then
-            table.insert(urls, url)
-        end
-    end
-    return urls
-end
+local function hasG5Combo()
+    local expected = {
+        {true, Enum.KeyCode.G},
+        {false, Enum.KeyCode.G},
+        {true, Enum.KeyCode.Five},
+        {false, Enum.KeyCode.Five},
+    }
 
-local function checkRemoteDependencies(mainSource)
-    local queue = {}
-    local queued = {}
-    local fetched = 0
-
-    for _, url in ipairs(extractLoadstringUrls(mainSource)) do
-        if not queued[url] then
-            queued[url] = true
-            table.insert(queue, {Url = url, Depth = 1})
-        end
-    end
-
-    local index = 1
-    while index <= #queue and fetched < CONFIG.MaxRemoteScripts do
-        local item = queue[index]
-        index += 1
-        fetched += 1
-
-        test("外部腳本可下載且語法正確：" .. item.Url, function()
-            local ok, body = pcall(function()
-                return game:HttpGet(item.Url)
-            end)
-            expect(ok, "HttpGet 失敗：" .. tostring(body))
-            expect(type(body) == "string" and body:find("%S"), "回傳內容為空")
-            expect(not body:match("^%s*404%s*:"), "網址回傳 404")
-            expect(not body:lower():match("^%s*<html") and not body:lower():match("^%s*<!doctype"), "網址回傳 HTML 而非 Luau")
-
-            local chunk, compileError = REAL_LOADSTRING(body)
-            expect(chunk ~= nil, "語法錯誤：" .. tostring(compileError))
-
-            if item.Depth < CONFIG.MaxRemoteDepth then
-                for _, nestedUrl in ipairs(extractLoadstringUrls(body)) do
-                    if not queued[nestedUrl] then
-                        queued[nestedUrl] = true
-                        table.insert(queue, {Url = nestedUrl, Depth = item.Depth + 1})
-                    end
-                end
+    for startIndex = 1, math.max(0, #KeyLogs - 3) do
+        local matches = true
+        for offset = 0, 3 do
+            local actual = KeyLogs[startIndex + offset]
+            local wanted = expected[offset + 1]
+            if actual.IsDown ~= wanted[1] or actual.KeyCode ~= wanted[2] then
+                matches = false
+                break
             end
+        end
+        if matches then
+            return true
+        end
+    end
+    return false
+end
+
+local TestMonsters = {}
+local OriginalDowned = nil
+local HasSavedDowned = false
+local SavedCharacter = nil
+local InitialKeyText = KeyButton and KeyButton.Text or nil
+
+local function removeTestMonsters()
+    for _, monster in ipairs(TestMonsters) do
+        pcall(function()
+            monster:Destroy()
+        end)
+    end
+    TestMonsters = {}
+
+    local folder = getPlayersFolder()
+    if folder then
+        local oldMonster = folder:FindFirstChild("EvadeInGameTestMonster")
+        if oldMonster then
+            oldMonster:Destroy()
+        end
+    end
+end
+
+local function createTestMonster()
+    removeTestMonsters()
+    local folder = getPlayersFolder()
+    expect(folder, "Workspace.Players 不存在")
+    local monster = Instance.new("Model")
+    monster.Name = "EvadeInGameTestMonster"
+    monster.Parent = folder
+    table.insert(TestMonsters, monster)
+end
+
+local function restoreState()
+    RoundTestRunning = false
+    removeTestMonsters()
+
+    if HasSavedDowned and SavedCharacter then
+        pcall(function()
+            SavedCharacter:SetAttribute("Downed", OriginalDowned)
         end)
     end
 
-    if index <= #queue then
-        fail("外部依賴檢查上限", string.format("仍有 %d 個網址未檢查，請提高 MaxRemoteScripts", #queue - index + 1))
+    if InitialKeyText and KeyButton and KeyButton.Text ~= InitialKeyText and type(firesignal) == "function" then
+        pcall(function()
+            firesignal(KeyButton.MouseButton1Click)
+        end)
+    end
+
+    if HookAvailable then
+        pcall(function()
+            hookmetamethod(game, "__namecall", OldNamecall)
+        end)
     end
 end
 
 print("============================================================")
-print("Evade 獨立功能測試（沙盒）")
-print("原始檔：" .. CONFIG.SourcePath)
+print("Evade 遊戲內功能測試")
+print("測試對象：目前遊戲中已運行的原腳本")
+print("不讀取任何電腦檔案")
 print("============================================================")
 
-if type(readfile) ~= "function" then
-    fail("環境檢查", "沒有 readfile，無法讀取 Evade.txt")
-    return Suite
-end
-if type(REAL_LOADSTRING) ~= "function" then
-    fail("環境檢查", "沒有 loadstring，無法建立記憶體測試沙盒")
-    return Suite
-end
+removeTestMonsters()
 
-local readOk, source = pcall(readfile, CONFIG.SourcePath)
-if not readOk or type(source) ~= "string" then
-    fail("讀取原始檔", tostring(source))
-    return Suite
-end
-pass("讀取 Evade.txt，未修改原檔")
-
-if source:sub(1, 3) == "\239\187\191" then
-    source = source:sub(4)
-end
-
-local sandbox = createSandbox()
-local prefix = [[
-local __deps = ...
-local game = __deps.game
-local workspace = __deps.workspace
-local Instance = __deps.Instance
-local Enum = __deps.Enum
-local UDim2 = __deps.UDim2
-local UDim = __deps.UDim
-local Color3 = __deps.Color3
-local task = __deps.task
-local print = __deps.print
-local loadstring = __deps.loadstring
-]]
-
-local suffix = [[
-return {
-    getRemote = getRemote,
-    fireSetPlayerMode = fireSetPlayerMode,
-    fireVIPCommand = fireVIPCommand,
-    simulateCombo = simulateCombo,
-    IsTrulyVisible = IsTrulyVisible,
-    IsFieldClean = IsFieldClean,
-    TriggerMapChange = TriggerMapChange,
-    TriggerMapScale = TriggerMapScale,
-    GetState = function()
-        return {
-            CurrentRounds = currentRounds,
-            WasMonsterPresent = wasMonsterPresent,
-            IsAutoKeyEnabled = isAutoKeyEnabled,
-            KeyText = KeyBtn.Text,
-            CounterText = counterLabel.Text,
-        }
-    end,
-    SetRoundState = function(rounds, monsterPresent)
-        currentRounds = rounds
-        wasMonsterPresent = monsterPresent
-    end,
-    SetAutoKey = function(enabled)
-        isAutoKeyEnabled = enabled
-    end,
-    Refs = {
-        KeyButton = KeyBtn,
-        EvadeGui = ScreenGui,
-        RoundGui = screenGui,
-        CounterLabel = counterLabel,
-    },
-}
-]]
-
-local mainChunk, compileError = REAL_LOADSTRING(prefix .. "\n" .. source .. "\n" .. suffix)
-if not mainChunk then
-    fail("Evade.txt 語法編譯", tostring(compileError))
-    return Suite
-end
-pass("Evade.txt 語法編譯成功")
-
-local loadOk, exports = pcall(mainChunk, sandbox.Deps)
-if not loadOk then
-    fail("沙盒載入 Evade.txt", tostring(exports))
-    return Suite
-end
-pass("Evade.txt 已在隔離沙盒完成頂層載入")
-
--- task.spawn 順序對應目前 Evade.txt：
--- 1 初始 SetPlayerMode、2 script.txt、3 specialround、4 復活、5 加速、6 回合計數。
-test("啟動流程建立 6 個背景工作", function()
-    equal(#sandbox.Spawned, 6, "task.spawn 數量")
+test("主 UI、G5 按鈕與回合計數 UI 已建立", function()
+    expect(EvadeGui and EvadeGui:IsA("ScreenGui"), "EvadeMergedGui 不存在")
+    expect(KeyButton and KeyButton:IsA("TextButton"), "AutoKeyToggle 不存在")
+    expect(CounterLabel and CounterLabel:IsA("TextLabel"), "CounterLabel 不存在")
+    expect(CounterLabel.Text:match("%d+") ~= nil, "回合計數文字沒有數字")
 end)
 
-test("啟動 UI 與預設 G5 開關", function()
-    local state = exports.GetState()
-    equal(state.IsAutoKeyEnabled, true, "G5 預設狀態")
-    equal(state.KeyText, "G5按鍵: 開啟on", "G5 初始文字")
-    equal(exports.Refs.EvadeGui.ResetOnSpawn, false, "EvadeMergedGui.ResetOnSpawn")
-    equal(exports.Refs.RoundGui.ResetOnSpawn, false, "RoundCounterGui.ResetOnSpawn")
-end)
-
-test("啟動 VIP 指令內容與順序可執行", function()
-    expectRemoteCall(sandbox, sandbox.VIPCommand, {"AddMap", "ValleyViewMall"}, "缺少 AddMap")
-    expectRemoteCall(sandbox, sandbox.VIPCommand, {"!map ValleyViewMall"}, "缺少初始 !map")
-    expectRemoteCall(sandbox, sandbox.VIPCommand, {"!Gamemode Pro"}, "缺少 !Gamemode Pro")
-end)
-
-test("初始背景工作發送 SetPlayerMode(true)", function()
-    sandbox.ClearRemoteCalls()
-    sandbox.RunSpawn(1)
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {true}, "初始 SetPlayerMode 未正確呼叫")
-end)
-
-test("外部 script.txt 載入工作會執行", function()
-    local before = #sandbox.ExecutedRemoteSources
-    sandbox.RunSpawn(2)
-    equal(#sandbox.ExecutedRemoteSources, before + 1, "script.txt 執行次數")
-end)
-
-test("getRemote 支援分類、根目錄備援與缺失回傳", function()
-    equal(exports.getRemote("Session", "SetPlayerMode"), sandbox.SetPlayerMode, "分類 Remote")
-    local rootRemote = sandbox.NewObject("RemoteEvent", "RootFallback", sandbox.Remotes)
-    equal(exports.getRemote("Anything", "RootFallback"), rootRemote, "根目錄備援")
-    equal(exports.getRemote("Session", "NotExists"), nil, "缺失 Remote 應回傳 nil")
-end)
-
-test("fireVIPCommand 保留多參數與型別", function()
-    sandbox.ClearRemoteCalls()
-    exports.fireVIPCommand("AddMap", "ValleyViewMall")
-    expectRemoteCall(sandbox, sandbox.VIPCommand, {"AddMap", "ValleyViewMall"})
-    sandbox.ClearRemoteCalls()
-    exports.fireSetPlayerMode(false)
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {false})
-end)
-
-test("G5 按鈕可切換開關與文字", function()
-    exports.SetAutoKey(true)
-    local button = exports.Refs.KeyButton
-    button.MouseButton1Click:Fire()
-    equal(exports.GetState().IsAutoKeyEnabled, false, "第一次點擊後狀態")
-    equal(exports.GetState().KeyText, "G5按鍵: 關閉off", "關閉文字")
-    button.MouseButton1Click:Fire()
-    equal(exports.GetState().IsAutoKeyEnabled, true, "第二次點擊後狀態")
-    equal(exports.GetState().KeyText, "G5按鍵: 開啟on", "開啟文字")
-end)
-
-test("G5 組合鍵順序為 G down/up、5 down/up", function()
-    exports.SetAutoKey(true)
-    sandbox.ClearKeyEvents()
-    sandbox.ResetWait()
-    exports.simulateCombo()
-    equal(#sandbox.KeyEvents, 4, "按鍵事件數量")
-    equal(sandbox.KeyEvents[1].IsDown, true, "G down")
-    equal(sandbox.KeyEvents[1].KeyCode, sandbox.Enum.KeyCode.G, "第一鍵為 G")
-    equal(sandbox.KeyEvents[2].IsDown, false, "G up")
-    equal(sandbox.KeyEvents[2].KeyCode, sandbox.Enum.KeyCode.G, "第二鍵為 G")
-    equal(sandbox.KeyEvents[3].IsDown, true, "5 down")
-    equal(sandbox.KeyEvents[3].KeyCode, sandbox.Enum.KeyCode.Five, "第三鍵為 5")
-    equal(sandbox.KeyEvents[4].IsDown, false, "5 up")
-    equal(sandbox.KeyEvents[4].KeyCode, sandbox.Enum.KeyCode.Five, "第四鍵為 5")
-end)
-
-test("G5 關閉時不發送按鍵", function()
-    exports.SetAutoKey(false)
-    sandbox.ClearKeyEvents()
-    sandbox.ResetWait()
-    exports.simulateCombo()
-    equal(#sandbox.KeyEvents, 0, "關閉後仍發送按鍵")
-    exports.SetAutoKey(true)
-end)
-
-test("CharacterAdded 會觸發 G5 組合鍵", function()
-    exports.SetAutoKey(true)
-    sandbox.ClearKeyEvents()
-    sandbox.ResetWait()
-    sandbox.LocalPlayer.CharacterAdded:Fire()
-    equal(#sandbox.KeyEvents, 4, "重生後按鍵事件數量")
-end)
-
-test("specialround 循環每輪發送正確指令", function()
-    sandbox.ClearRemoteCalls()
-    sandbox.RunSpawn(3, 1)
-    expectRemoteCall(sandbox, sandbox.VIPCommand, {"!specialround Plushie Hell"})
-end)
-
-test("IsTrulyVisible 檢查本身、父物件與 ScreenGui", function()
-    local gui = sandbox.NewObject("ScreenGui", "VisibilityGui", nil)
-    gui.Enabled = true
-    local frame = sandbox.NewObject("Frame", "Frame", gui)
-    local label = sandbox.NewObject("TextLabel", "Label", frame)
-    expect(exports.IsTrulyVisible(label), "全部可見時應為 true")
-    frame.Visible = false
-    expect(not exports.IsTrulyVisible(label), "父物件隱藏時應為 false")
-    frame.Visible = true
-    gui.Enabled = false
-    expect(not exports.IsTrulyVisible(label), "ScreenGui.Enabled=false 時應為 false")
-    gui.Enabled = true
-    label.Visible = false
-    expect(not exports.IsTrulyVisible(label), "自身隱藏時應為 false")
-end)
-
-test("IsFieldClean 能區分空場、玩家與鬼", function()
-    local folder = sandbox.SetMonsterPresent(false)
-    expect(exports.IsFieldClean(), "空 Players 應視為無鬼")
-    local playerCharacter = sandbox.NewObject("Model", "RealPlayer", folder)
-    playerCharacter.IsRealPlayer = true
-    expect(exports.IsFieldClean(), "只有玩家時應視為無鬼")
-    sandbox.NewObject("Model", "Monster", folder)
-    expect(not exports.IsFieldClean(), "有非玩家實體時應視為有鬼")
-    folder.Parent = nil
-    expect(not exports.IsFieldClean(), "Players 缺失時應回傳 false")
-end)
-
-test("復活：Players 資料夾不存在會發送 revive", function()
-    runReviveOnce(sandbox, exports, {RemovePlayersFolder = true})
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {true})
-    expect(sandbox.HasLog("revive"), "缺少 revive 記錄")
-end)
-
-test("復活：玩家不在場上會發送 revive", function()
-    runReviveOnce(sandbox, exports, {MissingCharacter = true})
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {true})
-end)
-
-test("復活：活著且未倒地不應發送", function()
-    runReviveOnce(sandbox, exports, {Health = 100})
-    equal(#sandbox.RemoteCalls, 0, "活著時不應呼叫 Remote")
-end)
-
-test("復活：Health=0 會發送 respawn", function()
-    runReviveOnce(sandbox, exports, {Health = 0})
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {true})
-    expect(sandbox.HasLog("respawn"), "缺少 respawn 記錄")
-end)
-
-test("復活：HumanoidStateType.Dead 會發送", function()
-    runReviveOnce(sandbox, exports, {
-        Health = 100,
-        HumanoidState = sandbox.Enum.HumanoidStateType.Dead,
-    })
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {true})
-end)
-
-test("復活：Downed 屬性會發送", function()
-    runReviveOnce(sandbox, exports, {Health = 100, Downed = true})
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {true})
-end)
-
-test("復活：State=Dead 會發送", function()
-    runReviveOnce(sandbox, exports, {Health = 100, State = "Dead"})
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {true})
-end)
-
-test("復活：可用 UserId 找到角色", function()
-    runReviveOnce(sandbox, exports, {Health = 0, UseUserId = true})
-    expectRemoteCall(sandbox, sandbox.SetPlayerMode, {true})
-end)
-
-test("復活：沒有 Humanoid 且無異常屬性時不誤判", function()
-    runReviveOnce(sandbox, exports, {WithoutHumanoid = true})
-    equal(#sandbox.RemoteCalls, 0, "沒有死亡依據時不應呼叫")
-end)
-
-test("自動加速：無鬼且計時器可見時發送 !time 1", function()
-    sandbox.SetMonsterPresent(false)
-    sandbox.SetRoundTimerVisible(true)
-    sandbox.ClearRemoteCalls()
-    sandbox.RunSpawn(5, 4)
-    expectRemoteCall(sandbox, sandbox.VIPCommand, {"!time 1"})
-end)
-
-test("自動加速：計時器隱藏時不發送", function()
-    sandbox.SetMonsterPresent(false)
-    sandbox.SetRoundTimerVisible(false)
-    sandbox.ClearRemoteCalls()
-    sandbox.RunSpawn(5, 1)
-    equal(#sandbox.RemoteCalls, 0, "隱藏計時器仍觸發加速")
-end)
-
-test("自動加速：場上有鬼時不發送", function()
-    sandbox.SetMonsterPresent(true)
-    sandbox.SetRoundTimerVisible(true)
-    sandbox.ClearRemoteCalls()
-    sandbox.RunSpawn(5, 1)
-    equal(#sandbox.RemoteCalls, 0, "有鬼時仍觸發加速")
-end)
-
-test("回合計數：鬼無到有會 +1 並觸發 mapscale 記錄", function()
-    sandbox.SetMonsterPresent(true)
-    exports.SetRoundState(0, false)
-    sandbox.ClearRemoteCalls()
-    sandbox.ClearLogs()
-    sandbox.RunSpawn(6, 1)
-    local state = exports.GetState()
-    equal(state.CurrentRounds, 1, "第一回合計數")
-    equal(state.WasMonsterPresent, true, "有鬼狀態應被記住")
-    equal(state.CounterText, "目前累計回合: 1", "計數 UI")
-    expect(sandbox.HasLog("mapscale 0.01"), "第 1 回合缺少 mapscale 記錄")
-end)
-
-test("回合計數：鬼持續存在不重複 +1", function()
-    sandbox.SetMonsterPresent(true)
-    exports.SetRoundState(1, true)
-    sandbox.RunSpawn(6, 1)
-    equal(exports.GetState().CurrentRounds, 1, "持續有鬼時計數不應改變")
-end)
-
-test("回合計數：鬼消失後狀態會歸零", function()
-    sandbox.SetMonsterPresent(false)
-    exports.SetRoundState(1, true)
-    sandbox.RunSpawn(6, 1)
-    equal(exports.GetState().CurrentRounds, 1, "無鬼時不應增加")
-    equal(exports.GetState().WasMonsterPresent, false, "無鬼狀態應被記住")
-end)
-
-test("回合計數：再次出鬼可累計第 2 回合", function()
-    sandbox.SetMonsterPresent(true)
-    exports.SetRoundState(1, false)
-    sandbox.RunSpawn(6, 1)
-    equal(exports.GetState().CurrentRounds, 2, "第二回合計數")
-end)
-
-test("換圖：第 3 回合發送 !map ValleyViewMall", function()
-    sandbox.SetMonsterPresent(true)
-    exports.SetRoundState(2, false)
-    sandbox.ClearRemoteCalls()
-    sandbox.RunSpawn(6, 2)
-    equal(exports.GetState().CurrentRounds, 3, "第三回合計數")
-    expectRemoteCall(sandbox, sandbox.VIPCommand, {"!map ValleyViewMall"})
-    equal(exports.GetState().CounterText, "目前累計回合: 3", "第三回合 UI")
-end)
-
-test("外部載入：5 個直接依賴都請求並執行於沙盒", function()
-    local expected = {
-        "https://raw.githubusercontent.com/E5alR9/E5s/refs/heads/main/script.txt",
-        "https://raw.githubusercontent.com/E5alR9/E5s/refs/heads/main/V7L",
-        "https://raw.githubusercontent.com/E5alR9/E5s/refs/heads/main/event",
-        "https://raw.githubusercontent.com/E5alR9/E5s/refs/heads/main/LP",
-        "https://raw.githubusercontent.com/E5alR9/E5s/refs/heads/main/timer",
-    }
-
-    for _, url in ipairs(expected) do
-        local requested = false
-        local executed = false
-        for _, requestedUrl in ipairs(sandbox.HttpRequests) do
-            if requestedUrl == url then
-                requested = true
-                break
-            end
-        end
-        for _, code in ipairs(sandbox.ExecutedRemoteSources) do
-            if string.find(code, url, 1, true) then
-                executed = true
-                break
-            end
-        end
-        expect(requested, "沒有請求：" .. url)
-        expect(executed, "沒有執行載入結果：" .. url)
+test("G5 按鈕可在遊戲中切換並還原", function()
+    expect(KeyButton, "找不到 G5 按鈕")
+    if type(firesignal) ~= "function" then
+        skipTest("執行器沒有 firesignal，無法自動點擊")
     end
+    local oldText = KeyButton.Text
+    firesignal(KeyButton.MouseButton1Click)
+    task.wait(0.1)
+    expect(KeyButton.Text ~= oldText, "點擊後文字沒有切換")
+    firesignal(KeyButton.MouseButton1Click)
+    task.wait(0.1)
+    expect(KeyButton.Text == oldText, "第二次點擊後沒有還原")
 end)
 
-if CONFIG.CheckRemoteScripts then
-    print("\n--- 外部真實依賴檢查（只下載與編譯，不執行） ---")
-    checkRemoteDependencies(source)
+test("自訂 Timer 與遊戲原 Timer 同步", function()
+    expect(CustomTimerLabel and CustomTimerLabel:IsA("TextLabel"), "CustomTimerGui.DisplayTimer 不存在")
+    local originalTimer = getOriginalTimer()
+    if not originalTimer then
+        skipTest("目前找不到遊戲原 Timer；請在回合中再測")
+    end
+    local synchronized = waitUntil(function()
+        return CustomTimerLabel.Text == originalTimer.Text
+    end, 2)
+    expect(synchronized, "自訂 Timer 文字沒有跟上原 Timer")
+end)
+
+test("V7L 高空平台與混沌軌道正在遊戲中運作", function()
+    local platform = Workspace:FindFirstChild("SafeAFKPlatform")
+    local system = Workspace:FindFirstChild("SphericalChaosSystem")
+    expect(platform and platform:IsA("BasePart"), "SafeAFKPlatform 不存在")
+    expect(platform.Anchored, "平台不是 Anchored")
+    expect(system, "SphericalChaosSystem 不存在")
+    local movingPart = system:FindFirstChildWhichIsA("BasePart", true)
+    expect(movingPart, "混沌系統內沒有 BasePart")
+    local firstPosition = movingPart.Position
+    task.wait(0.25)
+    expect((movingPart.Position - firstPosition).Magnitude > 0.0001, "軌道物件沒有移動")
+end)
+
+test("FPS 優化已套用至遊戲 Lighting", function()
+    expect(Lighting.GlobalShadows == false, "GlobalShadows 不是 false")
+    expect(Lighting.FogEnd >= 1000000000, "FogEnd 沒有設定為超大距離")
+end)
+
+test("自動收集模組正在遊戲中運行", function()
+    local active = _G.AutoFarmActive
+    expect(active ~= nil, "_G.AutoFarmActive 不存在，event 模組可能沒有載入")
+    if active == false then
+        skipTest("event 模組目前被切換為停止")
+    end
+    expect(type(_G.IsBusy) == "boolean", "_G.IsBusy 不是 boolean")
+end)
+
+test("specialround 循環實際向遊戲 Remote 送出指令", function()
+    expect(VIPCommand and VIPCommand:IsA("RemoteEvent"), "VIPCommand 不存在")
+    if not HookAvailable then
+        skipTest("需要 hookmetamethod 與 getnamecallmethod 才能觀察 FireServer")
+    end
+    FireLogs = {}
+    expect(waitForFire(VIPCommand, "!specialround Plushie Hell", CONFIG.RemoteTimeout), "3 秒內沒有觀察到 specialround 指令")
+end)
+
+if CONFIG.TestRevive then
+    test("死亡／倒地狀態會在遊戲中觸發復活 Remote", function()
+        expect(SetPlayerMode and SetPlayerMode:IsA("RemoteEvent"), "SetPlayerMode 不存在")
+        if not HookAvailable then
+            skipTest("需要 hookmetamethod 才能觀察復活 Remote")
+        end
+
+        FireLogs = {}
+        local character = getInGameCharacter()
+        if not character then
+            expect(waitUntil(hasSetPlayerModeTrue, CONFIG.RemoteTimeout), "不在場上時沒有送出復活")
+            return
+        end
+
+        SavedCharacter = character
+        OriginalDowned = character:GetAttribute("Downed")
+        HasSavedDowned = true
+
+        local ok, err = pcall(function()
+            character:SetAttribute("Downed", true)
+            expect(waitUntil(hasSetPlayerModeTrue, CONFIG.RemoteTimeout), "設定 Downed 後沒有送出 SetPlayerMode(true)")
+        end)
+
+        character:SetAttribute("Downed", OriginalDowned)
+        HasSavedDowned = false
+        if not ok then
+            error(err)
+        end
+    end)
 end
 
-print("\n============================================================")
-print(string.format("功能測試結果：%d 通過／%d 失敗", Suite.Passed, Suite.Failed))
-if Suite.Failed == 0 then
-    print("✅ 所有已列出的沙盒功能測試通過。")
+if CONFIG.TestG5 then
+    test("CharacterAdded 會讓遊戲收到 G、5 按下與放開", function()
+        if not HookAvailable then
+            skipTest("需要 hookmetamethod 才能觀察 VirtualInputManager")
+        end
+        if type(firesignal) ~= "function" then
+            skipTest("需要 firesignal 才能模擬 CharacterAdded")
+        end
+        expect(KeyButton, "找不到 G5 按鈕")
+
+        if KeyButton.Text ~= "G5按鍵: 開啟on" then
+            firesignal(KeyButton.MouseButton1Click)
+            task.wait(0.1)
+        end
+
+        KeyLogs = {}
+        firesignal(LocalPlayer.CharacterAdded)
+        expect(waitUntil(hasG5Combo, CONFIG.G5Timeout), "沒有收到完整 G down/up、5 down/up 順序")
+    end)
+end
+
+if CONFIG.TestAutoTime then
+    test("符合條件時原腳本會向遊戲送出 !time 1", function()
+        expect(VIPCommand, "VIPCommand 不存在")
+        if not HookAvailable then
+            skipTest("需要 hookmetamethod 才能觀察加速指令")
+        end
+        if not isFieldClean() then
+            skipTest("場上目前有鬼或非玩家實體，不符合加速條件")
+        end
+        local timerFrame = getRoundTimerFrame()
+        if not timerFrame or not isTrulyVisible(timerFrame) then
+            skipTest("RoundTimer 目前不可見，不符合加速條件")
+        end
+        FireLogs = {}
+        expect(waitForFire(VIPCommand, "!time 1", CONFIG.AutoTimeTimeout), "符合條件但 12 秒內沒有送出 !time 1")
+    end)
+end
+
+if CONFIG.TestRoundCounterAndMap then
+    test("遊戲內模擬 3 次鬼出現：計數與每 3 回合換圖", function()
+        expect(CounterLabel, "CounterLabel 不存在")
+        expect(VIPCommand, "VIPCommand 不存在")
+        if not HookAvailable then
+            skipTest("需要 hookmetamethod 才能確認換圖指令")
+        end
+        if not getPlayersFolder() then
+            skipTest("Workspace.Players 不存在")
+        end
+        if not isFieldClean() then
+            skipTest("請在場上無鬼時執行，才能測試無到有的邊緣計數")
+        end
+
+        local initialRounds = tonumber(CounterLabel.Text:match("%d+"))
+        expect(initialRounds ~= nil, "讀不到目前回合數")
+        local expectedMapRound = initialRounds + (3 - initialRounds % 3)
+        local mapObserved = false
+
+        RoundTestRunning = true
+        local ok, err = pcall(function()
+            task.wait(0.8) -- 等原腳本記錄無鬼狀態
+
+            for offset = 1, 3 do
+                local expectedRound = initialRounds + offset
+                FireLogs = {}
+                createTestMonster()
+
+                local counted = waitUntil(function()
+                    return tonumber(CounterLabel.Text:match("%d+")) == expectedRound
+                end, CONFIG.RoundTimeout)
+                expect(counted, "第 " .. tostring(offset) .. " 次模擬沒有正確計數")
+
+                if expectedRound == expectedMapRound then
+                    mapObserved = waitForFire(VIPCommand, "!map ValleyViewMall", CONFIG.RemoteTimeout)
+                    expect(mapObserved, "到達 3 的倍數時沒有送出換圖指令")
+                end
+
+                removeTestMonsters()
+                task.wait(0.8) -- 讓原腳本記錄無鬼，下一次才算新的出現
+            end
+        end)
+
+        RoundTestRunning = false
+        removeTestMonsters()
+        if not ok then
+            error(err)
+        end
+        expect(mapObserved, "沒有觀察到換圖指令")
+    end)
+end
+
+restoreState()
+
+print("============================================================")
+print(string.format("遊戲內測試結果：%d 通過／%d 失敗／%d 略過", Results.Passed, Results.Failed, Results.Skipped))
+if Results.Failed == 0 then
+    print("✅ 已執行的遊戲功能沒有發現失敗。SKIP 代表當下條件不足，不是通過。")
 else
-    warn("❌ 有失敗項目，請依 [FAIL] 修正。")
+    warn("❌ 有遊戲功能測試失敗，請看上方 [FAIL]。")
 end
-print("限制：沙盒能驗證主程式邏輯與送出內容，不能保證正式伺服器接受指令。")
-print("外部模組只驗證真實下載與語法；其內部遊戲行為仍需各自測試。")
-print("原檔未修改，且沙盒測試沒有對正式 Remote 呼叫 FireServer。")
-
-local storedGlobally = pcall(function()
-    _G.EvadeFunctionalTestResults = Suite
-end)
-if storedGlobally then
-    print("結果物件：_G.EvadeFunctionalTestResults")
+if CONFIG.BlockMapCommand then
+    print("換圖測試只確認指令觸發，已攔截實際換圖；要測伺服器換圖請把 BlockMapCommand 改成 false。")
 end
+print("回合測試使用本地假鬼，會讓原腳本計數器增加 3；測試物件已清除。")
+print("原腳本與電腦檔案都沒有被修改。")
 
-return Suite
+return Results
