@@ -1,58 +1,115 @@
+-- Evade 自訂 Timer：直接接收伺服器時間，不讀取任何遊戲 UI 文字或可見度。
+-- 已依實際掃描確認：UpdateServerStateRegistryUnreliable 會送出 ("Time", 秒數)。
+-- 這份只修 Timer 顯示；不修改原始 Evade.txt，也不送出任何 Remote。
 
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
--- ==========================================
--- 1. 建立自訂 UI 介面
--- ==========================================
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local Registry = Remotes:WaitForChild("Registry")
+local TimeRemote = Registry:WaitForChild("UpdateServerStateRegistryUnreliable")
+local StateRemote = Registry:FindFirstChild("UpdateServerStateRegistry")
+
+local runtime = type(getgenv) == "function" and getgenv() or _G
+
+-- 重複執行時，先清理這份腳本先前建立的連線與自訂 UI。
+local oldRuntime = runtime.EvadeServerTimerRuntime
+if oldRuntime then
+    for _, connection in ipairs(oldRuntime.Connections or {}) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    if oldRuntime.ScreenGui then
+        pcall(function()
+            oldRuntime.ScreenGui:Destroy()
+        end)
+    end
+end
+
+-- 清除舊版同名的自訂 Timer；不會碰遊戲本身的 UI。
+local oldCustomGui = PlayerGui:FindFirstChild("CustomTimerGui")
+if oldCustomGui then
+    oldCustomGui:Destroy()
+end
+
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CustomTimerGui"
-screenGui.ResetOnSpawn = false -- 角色死亡重生時不銷毀 UI
+screenGui.ResetOnSpawn = false
 screenGui.Parent = PlayerGui
 
 local timerLabel = Instance.new("TextLabel")
 timerLabel.Name = "DisplayTimer"
-timerLabel.Size = UDim2.new(0, 180, 0, 45)                 -- UI 寬度 180，高度 45
-timerLabel.Position = UDim2.new(0.5, -90, 0.1, 0)          -- 預設擺在畫面正上方中央
-timerLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)  -- 半透明深灰背景
+timerLabel.Size = UDim2.new(0, 180, 0, 45)
+timerLabel.Position = UDim2.new(0.5, -90, 0.1, 0)
+timerLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
 timerLabel.BackgroundTransparency = 0.3
-timerLabel.TextColor3 = Color3.fromRGB(255, 255, 255)      -- 白色文字
+timerLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 timerLabel.TextSize = 22
 timerLabel.Font = Enum.Font.SourceSansBold
-timerLabel.Text = "--:--"
+timerLabel.Text = "等待時間…"
+timerLabel.Active = true
+timerLabel.Draggable = true
 timerLabel.Parent = screenGui
 
--- 加上圓角美化 UI
 local uiCorner = Instance.new("UICorner")
 uiCorner.Parent = timerLabel
 
--- ==========================================
--- 2. 監聽與同步 Timer 文字
--- ==========================================
-task.spawn(function()
-	-- 尋找目標 Timer 物件的輔助函數
-	local function getTargetTimer()
-		local success, result = pcall(function()
-			return PlayerGui.Game.HUD.Overlay.RoundOverlay.RoundTimer.IngameRoundTimer.Timer
-		end)
-		return success and result or nil
-	end
+local connections = {}
+local publicState = {
+    Seconds = nil,
+    RoundStatus = nil,
+    LastUpdate = nil,
+}
 
-	-- 等待 UI 載入
-	local targetTimer = getTargetTimer()
-	while not targetTimer and task.wait(0.5) do
-		targetTimer = getTargetTimer()
-	end
+runtime.EvadeServerTimerState = publicState
+runtime.EvadeServerTimerRuntime = {
+    ScreenGui = screenGui,
+    Connections = connections,
+}
 
-	-- 當找到目標 Timer 時進行同步
-	if targetTimer then
-		-- 1. 立即同步當前文字
-		timerLabel.Text = targetTimer.Text
+local function renderTime()
+    local seconds = publicState.Seconds
+    if type(seconds) ~= "number" then
+        timerLabel.Text = "等待時間…"
+        return
+    end
 
-		-- 2. 綁定事件：只要原版的 Text 一有變化就立刻更新
-		targetTimer:GetPropertyChangedSignal("Text"):Connect(function()
-			timerLabel.Text = targetTimer.Text
-		end)
-	end
-end)
+    -- 實際報告中 -1 出現在 0 與下一階段之間，明確顯示為階段切換。
+    if seconds < 0 then
+        timerLabel.Text = "階段切換中"
+        return
+    end
+
+    local wholeSeconds = math.floor(seconds)
+    local minutes = math.floor(wholeSeconds / 60)
+    local remainder = wholeSeconds % 60
+    timerLabel.Text = string.format("%02d:%02d", minutes, remainder)
+end
+
+local function onRegistryUpdate(key, value)
+    if key == "Time" then
+        local seconds = tonumber(value)
+        if seconds == nil then
+            return
+        end
+
+        publicState.Seconds = seconds
+        publicState.LastUpdate = os.clock()
+        timerLabel:SetAttribute("ServerSeconds", seconds)
+        timerLabel:SetAttribute("LastServerUpdate", publicState.LastUpdate)
+        renderTime()
+    elseif key == "RoundStatus" then
+        publicState.RoundStatus = value
+        timerLabel:SetAttribute("RoundStatus", tostring(value))
+    end
+end
+
+table.insert(connections, TimeRemote.OnClientEvent:Connect(onRegistryUpdate))
+if StateRemote then
+    table.insert(connections, StateRemote.OnClientEvent:Connect(onRegistryUpdate))
+end
+
+print("[Timer] 已接收伺服器 Time／RoundStatus；不再依賴遊戲 UI。")
