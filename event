@@ -47,22 +47,23 @@ end
 -- 2. 動態讀取原版 Timer (防 GUI 重建失效)
 -- ==========================================
 task.spawn(function()
-    while _G.AutoFarmActive do
-        local targetTimer = nil
-        pcall(function()
-            targetTimer = PlayerGui.Game.HUD.Overlay.RoundOverlay.RoundTimer.IngameRoundTimer.Timer
-        end)
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+    local Registry = Remotes:WaitForChild("Registry")
+    local TimeRemote = Registry:WaitForChild("UpdateServerStateRegistryUnreliable")
 
-        if targetTimer and targetTimer:IsA("TextLabel") and targetTimer:IsDescendantOf(game) then
-            local txt = (targetTimer.ContentText ~= "" and targetTimer.ContentText) or targetTimer.Text
-            currentRemainingTime = parseTimeToSeconds(txt)
-        else
-            -- 找不到 UI 時（例如回合切換中），將時間設為安全預設值
-            currentRemainingTime = 9999
+    TimeRemote.OnClientEvent:Connect(function(key, value)
+        if not _G.AutoFarmActive or key ~= "Time" then
+            return
         end
-        
-        task.wait(0.1) -- 高頻動態抓取，完全不怕 UI 被遊戲重新建立
-    end
+
+        local seconds = tonumber(value)
+        if seconds ~= nil then
+            -- 伺服器在階段切換時會送 -1；
+            -- 轉成 0，維持原本最後 5 秒避難與新回合重置流程。
+            currentRemainingTime = math.max(seconds, 0)
+        end
+    end)
 end)
 
 -- ==========================
