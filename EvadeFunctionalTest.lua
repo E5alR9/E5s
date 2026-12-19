@@ -466,21 +466,93 @@ local ROUND_TIMER_PATHS = {
     {"Menu", "Views", "Spectate", "Top", "RoundTimer", "Timer"},
 }
 
+local function getTimerText(timer)
+    return timer.ContentText ~= "" and timer.ContentText or timer.Text
+end
+
+local function isClockText(text)
+    return type(text) == "string" and text:match("^%s*%d+%s*:%s*%d%d%s*$") ~= nil
+end
+
 local function getVisibleRoundTimer()
     for _, path in ipairs(ROUND_TIMER_PATHS) do
         local timer = getChildPath(PlayerGui, path)
-        if timer and timer:IsA("TextLabel") and isTrulyVisible(timer) then
-            local text = timer.ContentText ~= "" and timer.ContentText or timer.Text
-            if type(text) == "string" and text:match("^%s*%d+%s*:%s*%d%d%s*$") then
-                return timer
+        if timer and timer:IsA("TextLabel") and isTrulyVisible(timer) and isClockText(getTimerText(timer)) then
+            return timer
+        end
+    end
+
+    -- 若遊戲再次調整 UI，搜尋其他可見的 RoundTimer，排除非回合倒數。
+    local bestTimer = nil
+    local bestScore = -1
+    for _, timer in ipairs(PlayerGui:GetDescendants()) do
+        if timer:IsA("TextLabel") and isTrulyVisible(timer) and isClockText(getTimerText(timer)) then
+            local fullName = timer:GetFullName()
+            local isRoundPath = fullName:find("RoundTimer", 1, true) or fullName:find("Spectate", 1, true)
+            local isExcluded = fullName:find("Intermission", 1, true)
+                or fullName:find("Respawn", 1, true)
+                or fullName:find("CustomTimerGui", 1, true)
+                or fullName:find("EventPage", 1, true)
+                or fullName:find("MedalPage", 1, true)
+                or fullName:find("Rewards", 1, true)
+
+            if isRoundPath and not isExcluded then
+                local score = 0
+                if fullName:find("GameHud", 1, true) then score = score + 40 end
+                if fullName:find("Spectate", 1, true) then score = score + 30 end
+                if fullName:find("IngameRoundTimer", 1, true) then score = score + 20 end
+                if score > bestScore then
+                    bestTimer = timer
+                    bestScore = score
+                end
             end
         end
     end
-    return nil
+    return bestTimer
+end
+
+-- 找不到來源時，把目前遊戲中的候選物件整理進剪貼簿報告。
+local function describeTimerCandidates()
+    local candidates = {}
+    for _, timer in ipairs(PlayerGui:GetDescendants()) do
+        if timer:IsA("TextLabel") then
+            local fullName = timer:GetFullName()
+            local text = getTimerText(timer)
+            local namedTimer = timer.Name:lower():find("timer", 1, true) ~= nil
+            if not fullName:find("CustomTimerGui", 1, true) and (namedTimer or isClockText(text)) then
+                local visible = isTrulyVisible(timer)
+                local score = visible and 100 or 0
+                if fullName:find("RoundTimer", 1, true) then score = score + 20 end
+                if isClockText(text) then score = score + 10 end
+                table.insert(candidates, {
+                    Path = fullName,
+                    Text = tostring(text),
+                    Visible = visible,
+                    Score = score,
+                })
+            end
+        end
+    end
+
+    table.sort(candidates, function(a, b)
+        if a.Score ~= b.Score then return a.Score > b.Score end
+        return a.Path < b.Path
+    end)
+
+    local rows = {}
+    for index = 1, math.min(#candidates, 25) do
+        local item = candidates[index]
+        table.insert(rows, string.format("%s｜可見=%s｜Text=%s", item.Path, tostring(item.Visible), item.Text))
+    end
+    if #rows == 0 then
+        return "PlayerGui 內沒有任何名稱含 Timer 或時間格式的 TextLabel"
+    end
+    return table.concat(rows, "\n")
 end
 
 -- 讓重新載入的 event 模組也使用完全相同的 Timer 選擇邏輯。
 _G.EvadeGetVisibleRoundTimer = getVisibleRoundTimer
+_G.EvadeDescribeTimerCandidates = describeTimerCandidates
 
 local function isFieldClean()
     local folder = Workspace:FindFirstChild("Players")
@@ -508,8 +580,28 @@ else
     warn("[2] 找不到 SetPlayerMode，請重新執行剪貼簿診斷工具")
 end
 
--- 3A. 自訂 Timer：改綁新版 GameHud.Round.RoundTimer.IngameRoundTimer.Timer。
-local customGui = PlayerGui:FindFirstChild("CustomTimerGui")
+-- 3A. 重複執行時先停止舊修正循環，只保留最新建立的自訂 Timer UI。
+local hadPreviousFixLoops = _G.EvadeFix23TimerSync or _G.EvadeFix23AutoTime
+_G.EvadeFix23TimerSync = false
+_G.EvadeFix23AutoTime = false
+if hadPreviousFixLoops then
+    print("[3] 偵測到舊修正循環，等待其完整停止後再啟動新版")
+    task.wait(7)
+else
+    task.wait(0.1)
+end
+
+local customGuis = {}
+for _, child in ipairs(PlayerGui:GetChildren()) do
+    if child.Name == "CustomTimerGui" and child:IsA("ScreenGui") then
+        table.insert(customGuis, child)
+    end
+end
+
+local customGui = customGuis[#customGuis]
+for index = 1, #customGuis - 1 do
+    customGuis[index]:Destroy()
+end
 local customLabel = customGui and customGui:FindFirstChild("DisplayTimer")
 
 if customLabel and not _G.EvadeFix23TimerSync then
@@ -1078,15 +1170,16 @@ test("自訂 Timer 與遊戲原 Timer 同步", function()
     expect(CustomTimerLabel and CustomTimerLabel:IsA("TextLabel"), "CustomTimerGui.DisplayTimer 不存在")
     local originalTimer = getOriginalTimer()
     if not originalTimer then
-        skipTest("目前找不到遊戲原 Timer；請在回合中再測")
-    end
-    if not isTrulyVisible(originalTimer) then
-        skipTest("遊戲原 Timer 目前隱藏；請在實際回合倒數時再測")
+        local details = _G.EvadeDescribeTimerCandidates and _G.EvadeDescribeTimerCandidates() or "沒有診斷資料"
+        skipTest("目前找不到可見且有效的回合 Timer。候選物件：\n" .. details)
     end
     local synchronized = waitUntil(function()
-        return CustomTimerLabel.Text == originalTimer.Text
+        local currentTimer = getOriginalTimer()
+        if not currentTimer then return false end
+        local expectedText = currentTimer.ContentText ~= "" and currentTimer.ContentText or currentTimer.Text
+        return CustomTimerLabel.Text == expectedText
     end, 2)
-    expect(synchronized, "自訂 Timer 文字沒有跟上原 Timer")
+    expect(synchronized, "自訂 Timer 文字沒有跟上原 Timer：" .. originalTimer:GetFullName())
 end)
 
 test("V7L 高空平台與混沌軌道正在遊戲中運作", function()
