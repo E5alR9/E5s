@@ -458,6 +458,30 @@ local function isTrulyVisible(element)
     return true
 end
 
+-- 只選擇真正可見、內容也是 MM:SS 的回合 Timer。
+-- 同一回合可能依玩家狀態顯示在遊戲 HUD 或觀戰介面。
+local ROUND_TIMER_PATHS = {
+    {"GameHud", "Round", "RoundTimer", "IngameRoundTimer", "Timer"},
+    {"Game", "HUD", "Overlay", "RoundOverlay", "RoundTimer", "IngameRoundTimer", "Timer"},
+    {"Menu", "Views", "Spectate", "Top", "RoundTimer", "Timer"},
+}
+
+local function getVisibleRoundTimer()
+    for _, path in ipairs(ROUND_TIMER_PATHS) do
+        local timer = getChildPath(PlayerGui, path)
+        if timer and timer:IsA("TextLabel") and isTrulyVisible(timer) then
+            local text = timer.ContentText ~= "" and timer.ContentText or timer.Text
+            if type(text) == "string" and text:match("^%s*%d+%s*:%s*%d%d%s*$") then
+                return timer
+            end
+        end
+    end
+    return nil
+end
+
+-- 讓重新載入的 event 模組也使用完全相同的 Timer 選擇邏輯。
+_G.EvadeGetVisibleRoundTimer = getVisibleRoundTimer
+
 local function isFieldClean()
     local folder = Workspace:FindFirstChild("Players")
     if not folder then
@@ -517,8 +541,8 @@ if customLabel and not _G.EvadeFix23TimerSync then
 
     task.spawn(function()
         while _G.EvadeFix23TimerSync and customLabel and customLabel.Parent do
-            local timer = getOriginalTimer()
-            if timer and isTrulyVisible(timer) then
+            local timer = getVisibleRoundTimer()
+            if timer then
                 bindTimer(timer)
             else
                 bindTimer(nil)
@@ -540,19 +564,23 @@ if getNewRoundTimerFrame() and not _G.EvadeFix23AutoTime then
 
     task.spawn(function()
         while _G.EvadeFix23AutoTime do
-            local timerFrame = getNewRoundTimerFrame()
+            local activeTimer = getVisibleRoundTimer()
 
-            if timerFrame and isFieldClean() and isTrulyVisible(timerFrame) then
+            if activeTimer and isFieldClean() then
                 task.wait(0.1)
 
-                if timerFrame.Parent and isFieldClean() and isTrulyVisible(timerFrame) then
+                if activeTimer.Parent and isFieldClean() and getVisibleRoundTimer() == activeTimer then
                     pcall(function()
                         task.wait(2.5)
-                        fireVIPCommand("!time 1")
-                        print("[3] 新版 Timer 路徑觸發：!time 1")
-                        task.wait(2)
+                        if isFieldClean() and getVisibleRoundTimer() then
+                            fireVIPCommand("!time 1")
+                            print("[3] 可見回合 Timer 觸發：!time 1")
+                            task.wait(2)
+                        end
                     end)
                     task.wait(4)
+                else
+                    task.wait(0.5)
                 end
             else
                 task.wait(1)
@@ -578,6 +606,7 @@ end
 local EVENT_URL = "https://raw.githubusercontent.com/E5alR9/E5s/refs/heads/main/event"
 local OLD_TIMER_EXPRESSION = "PlayerGui.Game.HUD.Overlay.RoundOverlay.RoundTimer.IngameRoundTimer.Timer"
 local NEW_TIMER_EXPRESSION = "PlayerGui.GameHud.Round.RoundTimer.IngameRoundTimer.Timer"
+local TIMER_RESOLVER_EXPRESSION = "(_G.EvadeGetVisibleRoundTimer and _G.EvadeGetVisibleRoundTimer() or nil)"
 
 if getNewRoundTimerFrame() and _G.AutoFarmActive == true and not _G.EvadeFix23EventPatchRunning then
     _G.EvadeFix23EventPatchRunning = true
@@ -595,8 +624,11 @@ if getNewRoundTimerFrame() and _G.AutoFarmActive == true and not _G.EvadeFix23Ev
 
         local startPos, endPos = eventSource:find(OLD_TIMER_EXPRESSION, 1, true)
         if not startPos then
-            if eventSource:find(NEW_TIMER_EXPRESSION, 1, true) then
-                print("[3] 線上 event 模組已經使用新版 Timer 路徑，不需替換")
+            startPos, endPos = eventSource:find(NEW_TIMER_EXPRESSION, 1, true)
+        end
+        if not startPos then
+            if eventSource:find(TIMER_RESOLVER_EXPRESSION, 1, true) then
+                print("[3] 線上 event 模組已經使用動態 Timer 選擇，不需替換")
             else
                 warn("[3] event 模組內找不到預期的 Timer 路徑，為避免誤改，略過重啟")
             end
@@ -605,7 +637,7 @@ if getNewRoundTimerFrame() and _G.AutoFarmActive == true and not _G.EvadeFix23Ev
         end
 
         local patchedSource = eventSource:sub(1, startPos - 1)
-            .. NEW_TIMER_EXPRESSION
+            .. TIMER_RESOLVER_EXPRESSION
             .. eventSource:sub(endPos + 1)
 
         local visibilityHelper = [[
@@ -650,7 +682,7 @@ end
 
         if runOk then
             _G.EvadeFix23EventPatched = true
-            print("[3] event 自動收集已改用新版 Timer，最後 5 秒避難與新回合重置恢復")
+            print("[3] event 自動收集已改用可見回合 Timer，最後 5 秒避難與新回合重置恢復")
         else
             warn("[3] event 修正版執行失敗：" .. tostring(runError))
         end
@@ -821,12 +853,7 @@ local function getRoundTimerFrame()
 end
 
 local function getOriginalTimer()
-    local roundTimer = getRoundTimerFrame()
-    if not roundTimer then
-        return nil
-    end
-    local ingameTimer = roundTimer:FindFirstChild("IngameRoundTimer")
-    return ingameTimer and ingameTimer:FindFirstChild("Timer")
+    return _G.EvadeGetVisibleRoundTimer and _G.EvadeGetVisibleRoundTimer() or nil
 end
 
 local function isTrulyVisible(element)
@@ -1183,9 +1210,9 @@ if CONFIG.TestAutoTime then
         if not isFieldClean() then
             skipTest("場上目前有鬼或非玩家實體，不符合加速條件")
         end
-        local timerFrame = getRoundTimerFrame()
-        if not timerFrame or not isTrulyVisible(timerFrame) then
-            skipTest("RoundTimer 目前不可見，不符合加速條件")
+        local activeTimer = getOriginalTimer()
+        if not activeTimer then
+            skipTest("目前沒有可見且有效的回合 Timer，不符合加速條件")
         end
         FireLogs = {}
         expect(waitForFire(VIPCommand, "!time 1", CONFIG.AutoTimeTimeout), "符合條件但 12 秒內沒有送出 !time 1")
