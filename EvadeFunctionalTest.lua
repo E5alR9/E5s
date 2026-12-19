@@ -1,51 +1,14 @@
--- EvadeClipboardDiagnostics.lua
--- 在 Roblox Evade 內執行；Timer 診斷建議在回合中執行。
--- 不讀寫任何電腦檔案，只收集遊戲物件資訊並複製到剪貼簿。
+-- EvadeInGameFix23.lua
+-- 先執行原腳本，再執行此遊戲內修正。
+-- 不讀寫任何電腦檔案，不修改原腳本；只補上新版 Timer 路徑相容。
 
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 5)
 
-local Lines = {}
-local function add(text)
-    table.insert(Lines, tostring(text or ""))
-end
-
-local function safeProperty(object, propertyName)
-    local ok, value = pcall(function()
-        return object[propertyName]
-    end)
-    if ok then
-        return tostring(value)
-    end
-    return "<無法讀取>"
-end
-
-local function describe(object)
-    if not object then
-        return "nil"
-    end
-
-    local details = {
-        object:GetFullName(),
-        "[" .. object.ClassName .. "]",
-    }
-
-    if object:IsA("GuiObject") then
-        table.insert(details, "Visible=" .. safeProperty(object, "Visible"))
-    end
-    if object:IsA("ScreenGui") then
-        table.insert(details, "Enabled=" .. safeProperty(object, "Enabled"))
-    end
-    if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
-        table.insert(details, "Text=" .. safeProperty(object, "Text"))
-        table.insert(details, "ContentText=" .. safeProperty(object, "ContentText"))
-    end
-    return table.concat(details, " | ")
-end
-
-local function getPath(root, names)
+local function getChildPath(root, names)
     local current = root
     for _, name in ipairs(names) do
         if not current then
@@ -56,158 +19,226 @@ local function getPath(root, names)
     return current
 end
 
-local function dumpTree(root, maxDepth, maxLines)
-    if not root then
-        add("  <不存在>")
-        return
-    end
-
-    local count = 0
-    local function walk(object, depth)
-        if count >= maxLines then
-            return
-        end
-
-        add(string.rep("  ", depth + 1) .. "- " .. describe(object))
-        count = count + 1
-        if depth >= maxDepth then
-            return
-        end
-
-        local children = object:GetChildren()
-        table.sort(children, function(a, b)
-            return a.Name:lower() < b.Name:lower()
-        end)
-        for _, child in ipairs(children) do
-            walk(child, depth + 1)
-        end
-    end
-
-    walk(root, 0)
-    if count >= maxLines then
-        add("  ...已達列出行數上限，其餘省略")
-    end
+local function getNewRoundTimerFrame()
+    return getChildPath(PlayerGui, {"GameHud", "Round", "RoundTimer"})
 end
 
-local function dumpSearch(root, title, predicate, maxMatches)
-    add(title)
+local function getOldRoundTimerFrame()
+    return getChildPath(PlayerGui, {"Game", "HUD", "Overlay", "RoundOverlay", "RoundTimer"})
+end
+
+local function getOriginalTimer()
+    local frame = getNewRoundTimerFrame() or getOldRoundTimerFrame()
+    if not frame then
+        return nil
+    end
+    local ingame = frame:FindFirstChild("IngameRoundTimer")
+    return ingame and ingame:FindFirstChild("Timer")
+end
+
+local function findRemote(category, name)
+    local root = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:FindFirstChild("Events")
     if not root then
-        add("  <搜尋根物件不存在>")
-        return
+        return nil
+    end
+    local folder = root:FindFirstChild(category)
+    return (folder and folder:FindFirstChild(name)) or root:FindFirstChild(name)
+end
+
+local function fireVIPCommand(...)
+    local args = {...}
+    pcall(function()
+        local remote = findRemote("Admin", "VIPCommand")
+        if remote then
+            remote:FireServer(table.unpack(args))
+        end
+    end)
+end
+
+local function isTrulyVisible(element)
+    if not element or not element.Visible then
+        return false
+    end
+    local current = element.Parent
+    while current do
+        if current:IsA("ScreenGui") then
+            return current.Enabled
+        elseif current:IsA("GuiObject") and not current.Visible then
+            return false
+        end
+        current = current.Parent
+    end
+    return true
+end
+
+local function isFieldClean()
+    local folder = Workspace:FindFirstChild("Players")
+    if not folder then
+        return false
+    end
+    for _, entity in ipairs(folder:GetChildren()) do
+        if not Players:GetPlayerFromCharacter(entity) then
+            return false
+        end
+    end
+    return true
+end
+
+print("============================================================")
+print("Evade 遊戲內修正：SetPlayerMode 檢查＋新版 Timer 相容")
+print("============================================================")
+
+-- 2. SetPlayerMode：路徑沒有改，只是新版類別為 UnreliableRemoteEvent。
+local setPlayerMode = findRemote("Session", "SetPlayerMode")
+if setPlayerMode then
+    print("[2] SetPlayerMode：" .. setPlayerMode:GetFullName())
+    print("[2] 類別：" .. setPlayerMode.ClassName .. "；FireServer 用法相容，不需要修改原腳本")
+else
+    warn("[2] 找不到 SetPlayerMode，請重新執行剪貼簿診斷工具")
+end
+
+-- 3A. 自訂 Timer：改綁新版 GameHud.Round.RoundTimer.IngameRoundTimer.Timer。
+local customGui = PlayerGui:FindFirstChild("CustomTimerGui")
+local customLabel = customGui and customGui:FindFirstChild("DisplayTimer")
+
+if customLabel and not _G.EvadeFix23TimerSync then
+    _G.EvadeFix23TimerSync = true
+    local boundTimer = nil
+    local connection = nil
+
+    local function bindTimer(timer)
+        if timer == boundTimer then
+            return
+        end
+
+        if connection then
+            connection:Disconnect()
+            connection = nil
+        end
+        boundTimer = timer
+
+        if timer then
+            customLabel.Text = timer.Text
+            connection = timer:GetPropertyChangedSignal("Text"):Connect(function()
+                if customLabel and customLabel.Parent then
+                    customLabel.Text = timer.Text
+                end
+            end)
+            print("[3] Timer 已綁定：" .. timer:GetFullName())
+        end
     end
 
-    local matches = 0
-    for _, object in ipairs(root:GetDescendants()) do
-        if predicate(object) then
-            matches = matches + 1
-            if matches <= maxMatches then
-                add("  " .. describe(object))
+    task.spawn(function()
+        while _G.EvadeFix23TimerSync and customLabel and customLabel.Parent do
+            bindTimer(getOriginalTimer())
+            task.wait(0.5)
+        end
+        _G.EvadeFix23TimerSync = false
+    end)
+elseif customLabel then
+    print("[3] Timer 新路徑修正已經在運行")
+else
+    warn("[3] 找不到 CustomTimerGui.DisplayTimer；請先執行原腳本")
+end
+
+-- 3B. 主腳本自動加速：只有新版 RoundTimer 存在時才啟用，避免舊版雙重執行。
+if getNewRoundTimerFrame() and not _G.EvadeFix23AutoTime then
+    _G.EvadeFix23AutoTime = true
+
+    task.spawn(function()
+        while _G.EvadeFix23AutoTime do
+            local timerFrame = getNewRoundTimerFrame()
+
+            if timerFrame and isFieldClean() and isTrulyVisible(timerFrame) then
+                task.wait(0.1)
+
+                if timerFrame.Parent and isFieldClean() and isTrulyVisible(timerFrame) then
+                    pcall(function()
+                        task.wait(2.5)
+                        fireVIPCommand("!time 1")
+                        print("[3] 新版 Timer 路徑觸發：!time 1")
+                        task.wait(2)
+                    end)
+                    task.wait(4)
+                end
+            else
+                task.wait(1)
             end
         end
-    end
+    end)
 
-    if matches == 0 then
-        add("  <沒有符合的物件>")
-    elseif matches > maxMatches then
-        add(string.format("  ...共有 %d 個，只列出前 %d 個", matches, maxMatches))
-    else
-        add("  共 " .. matches .. " 個")
-    end
-end
-
-local function checkExpectedPath(label, root, names)
-    local object = getPath(root, names)
-    add(label .. "：" .. (object and describe(object) or "不存在"))
-    return object
-end
-
-add("=== Evade SetPlayerMode / Timer 遊戲診斷 ===")
-add("PlaceId：" .. tostring(game.PlaceId))
-add("PlaceVersion：" .. tostring(game.PlaceVersion))
-add("")
-
-add("=== 1. SetPlayerMode：原腳本預期路徑 ===")
-checkExpectedPath("Remotes.Session.SetPlayerMode", ReplicatedStorage, {"Remotes", "Session", "SetPlayerMode"})
-checkExpectedPath("Remotes.SetPlayerMode", ReplicatedStorage, {"Remotes", "SetPlayerMode"})
-checkExpectedPath("Events.Session.SetPlayerMode", ReplicatedStorage, {"Events", "Session", "SetPlayerMode"})
-checkExpectedPath("Events.SetPlayerMode", ReplicatedStorage, {"Events", "SetPlayerMode"})
-add("")
-
-dumpSearch(ReplicatedStorage, "=== 2. 全部名稱包含 mode / revive / respawn 的物件 ===", function(object)
-    local name = object.Name:lower()
-    return name:find("mode", 1, true)
-        or name:find("revive", 1, true)
-        or name:find("respawn", 1, true)
-end, 100)
-add("")
-
-add("=== 3. ReplicatedStorage.Remotes 結構（深度 3） ===")
-dumpTree(ReplicatedStorage:FindFirstChild("Remotes"), 3, 300)
-add("")
-
-add("=== 4. ReplicatedStorage.Events 結構（深度 3） ===")
-dumpTree(ReplicatedStorage:FindFirstChild("Events"), 3, 300)
-add("")
-
-add("=== 5. Timer：原腳本預期路徑 ===")
-checkExpectedPath("PlayerGui.Game", PlayerGui, {"Game"})
-checkExpectedPath("Game.HUD", PlayerGui, {"Game", "HUD"})
-checkExpectedPath("HUD.Overlay", PlayerGui, {"Game", "HUD", "Overlay"})
-local roundOverlay = checkExpectedPath("Overlay.RoundOverlay", PlayerGui, {"Game", "HUD", "Overlay", "RoundOverlay"})
-local roundTimer = checkExpectedPath("RoundOverlay.RoundTimer", PlayerGui, {"Game", "HUD", "Overlay", "RoundOverlay", "RoundTimer"})
-checkExpectedPath("RoundTimer.IngameRoundTimer", PlayerGui, {"Game", "HUD", "Overlay", "RoundOverlay", "RoundTimer", "IngameRoundTimer"})
-checkExpectedPath("IngameRoundTimer.Timer", PlayerGui, {"Game", "HUD", "Overlay", "RoundOverlay", "RoundTimer", "IngameRoundTimer", "Timer"})
-checkExpectedPath("自訂 DisplayTimer", PlayerGui, {"CustomTimerGui", "DisplayTimer"})
-add("")
-
-add("=== 6. PlayerGui 直接子物件 ===")
-dumpTree(PlayerGui, 0, 100)
-add("")
-
-add("=== 7. RoundOverlay 結構（深度 5） ===")
-dumpTree(roundOverlay, 5, 250)
-add("")
-
-add("=== 8. RoundTimer 結構（深度 5） ===")
-dumpTree(roundTimer, 5, 250)
-add("")
-
-dumpSearch(PlayerGui, "=== 9. PlayerGui 內名稱包含 timer 的物件 ===", function(object)
-    return object.Name:lower():find("timer", 1, true) ~= nil
-end, 120)
-add("")
-
-add("=== 10. 原 Timer 可見狀態的父物件鏈 ===")
-if roundTimer then
-    local current = roundTimer
-    local depth = 0
-    while current and depth < 20 do
-        add("  " .. describe(current))
-        current = current.Parent
-        depth = depth + 1
-    end
+    print("[3] 新版 RoundTimer 自動加速偵測已啟動")
+elseif not getNewRoundTimerFrame() then
+    print("[3] 目前使用舊版 Timer UI，沿用原腳本，不另外啟動加速循環")
 else
-    add("  <RoundTimer 不存在，無法建立父物件鏈>")
+    print("[3] 新版自動加速修正已經在運行")
 end
 
-local report = table.concat(Lines, "\n")
-local copyToClipboard = setclipboard or toclipboard
-
-if type(copyToClipboard) == "function" then
-    local ok, err = pcall(copyToClipboard, report)
-    if ok then
-        print("============================================================")
-        print("✅ SetPlayerMode／Timer 診斷已複製到剪貼簿")
-        print("請直接用 Ctrl+V 貼上，把完整文字傳給我。")
-        print("報告行數：" .. #Lines)
-        print("============================================================")
-    else
-        warn("複製到剪貼簿失敗，以下輸出完整報告：" .. tostring(err))
-        print(report)
-    end
+local currentTimer = getOriginalTimer()
+if currentTimer then
+    print("[3] 目前原 Timer：" .. currentTimer:GetFullName() .. "｜Text=" .. currentTimer.Text)
 else
-    warn("此執行器沒有 setclipboard／toclipboard，以下輸出完整報告，請手動複製：")
-    print(report)
+    warn("[3] 目前找不到原 Timer；若正在大廳，請進入回合後再觀察")
 end
 
-return report
+-- 3C. event 自動收集模組：原碼也把剩餘時間繫結在舊路徑，需要在記憶體中更新後重啟。
+local EVENT_URL = "https://raw.githubusercontent.com/E5alR9/E5s/refs/heads/main/event"
+local OLD_TIMER_EXPRESSION = "PlayerGui.Game.HUD.Overlay.RoundOverlay.RoundTimer.IngameRoundTimer.Timer"
+local NEW_TIMER_EXPRESSION = "PlayerGui.GameHud.Round.RoundTimer.IngameRoundTimer.Timer"
+
+if getNewRoundTimerFrame() and _G.AutoFarmActive == true and not _G.EvadeFix23EventPatchRunning then
+    _G.EvadeFix23EventPatchRunning = true
+
+    task.spawn(function()
+        local ok, eventSource = pcall(function()
+            return game:HttpGet(EVENT_URL)
+        end)
+
+        if not ok or type(eventSource) ~= "string" then
+            warn("[3] event 模組下載失敗，舊自動收集仍繼續運行：" .. tostring(eventSource))
+            _G.EvadeFix23EventPatchRunning = false
+            return
+        end
+
+        local startPos, endPos = eventSource:find(OLD_TIMER_EXPRESSION, 1, true)
+        if not startPos then
+            if eventSource:find(NEW_TIMER_EXPRESSION, 1, true) then
+                print("[3] 線上 event 模組已經使用新版 Timer 路徑，不需替換")
+            else
+                warn("[3] event 模組內找不到預期的 Timer 路徑，為避免誤改，略過重啟")
+            end
+            _G.EvadeFix23EventPatchRunning = false
+            return
+        end
+
+        local patchedSource = eventSource:sub(1, startPos - 1)
+            .. NEW_TIMER_EXPRESSION
+            .. eventSource:sub(endPos + 1)
+        local chunk, compileError = loadstring(patchedSource)
+
+        if not chunk then
+            warn("[3] event 修正版語法錯誤，舊自動收集仍繼續運行：" .. tostring(compileError))
+            _G.EvadeFix23EventPatchRunning = false
+            return
+        end
+
+        -- 舊 event 的兩個 while 循環都會在旗標 false 後停止，再由修正版重新啟動。
+        _G.AutoFarmActive = false
+        task.wait(0.6)
+        local runOk, runError = pcall(chunk)
+
+        if runOk then
+            _G.EvadeFix23EventPatched = true
+            print("[3] event 自動收集已改用新版 Timer，最後 5 秒避難與新回合重置恢復")
+        else
+            warn("[3] event 修正版執行失敗：" .. tostring(runError))
+        end
+        _G.EvadeFix23EventPatchRunning = false
+    end)
+elseif _G.AutoFarmActive == false then
+    print("[3] event 自動收集目前是手動停止狀態，不自動重新啟動")
+elseif not getNewRoundTimerFrame() then
+    print("[3] 舊版 UI 的 event 不需替換 Timer 路徑")
+end
+
+print("修正完成。現在可重新執行 EvadeInGameTest.lua 驗證。")
