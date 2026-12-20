@@ -448,7 +448,7 @@ uiStroke.Parent = counterLabel
 
 local function IsTrulyVisible(element)
 
-    if not element or not element.Visible then return false end
+    if not element or not element:IsA("GuiObject") or not element.Visible then return false end
 
     local current = element.Parent
 
@@ -518,23 +518,47 @@ task.spawn(function()
 
             if PlayerGui then
 
-                local gameUI = PlayerGui:FindFirstChild("Game")
+                pcall(function()
 
-                local hud = gameUI and gameUI:FindFirstChild("HUD")
+                    local roundTimer = nil
 
-                local overlay = hud and hud:FindFirstChild("Overlay")
+                    -- 新版路徑: PlayerGui.GameHud.Round.RoundTimer(.RoundTimer)
 
-                local roundOverlay = overlay and overlay:FindFirstChild("RoundOverlay")
+                    local gameHud = PlayerGui:FindFirstChild("GameHud")
 
-                local roundTimer = roundOverlay and roundOverlay:FindFirstChild("RoundTimer")
+                    local roundFrame = gameHud and gameHud:FindFirstChild("Round")
 
+                    local timerContainer = roundFrame and roundFrame:FindFirstChild("RoundTimer")
 
+                    if timerContainer then
 
-                if roundTimer and IsTrulyVisible(roundTimer) then
+                        roundTimer = timerContainer:FindFirstChild("RoundTimer") or timerContainer
 
-                    foundVisibleTimer = true
+                    end
 
-                end
+                    -- 舊版路徑備援: PlayerGui.Game.HUD.Overlay.RoundOverlay.RoundTimer
+
+                    if not roundTimer then
+
+                        local gameUI = PlayerGui:FindFirstChild("Game")
+
+                        local hud = gameUI and gameUI:FindFirstChild("HUD")
+
+                        local overlay = hud and hud:FindFirstChild("Overlay")
+
+                        local roundOverlay = overlay and overlay:FindFirstChild("RoundOverlay")
+
+                        roundTimer = roundOverlay and roundOverlay:FindFirstChild("RoundTimer")
+
+                    end
+
+                    if roundTimer and IsTrulyVisible(roundTimer) then
+
+                        foundVisibleTimer = true
+
+                    end
+
+                end)
 
             end
 
